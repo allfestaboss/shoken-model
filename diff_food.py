@@ -19,22 +19,42 @@ Foursquare の date_closed は現実の閉店を測っていなかった（人�
   python3 diff_food.py                     # 最も古い版と最も新しい版
 """
 import csv
+import gzip
 import sys
 from pathlib import Path
 
-from parse_food import DINING, MOBILE, SNAP, clean, load
+from parse_food import DINING, MOBILE, SNAP, clean
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
+
+# 版をまるごと dict に載せる旧方式は、100万行×2版で 3.3GB まで膨らみ、
+# 2026-11-20 に VPS（6GB・170コンテナ同居）で OOM で落ちた。
+# いまは1行ずつ流し読みし、手元に持つのは「行番号の集合」と
+# 「出力に使う飲食の行」だけにする（数百MB）。結果は旧方式と1バイトも違わない。
 
 
 def versions() -> list:
     return sorted(d for d in SNAP.glob("*") if d.is_dir())
 
 
-def index(rows: list) -> dict:
-    """行番号 -> レコード。行番号は事業所ごとに振られ、版をまたいで変わらない。"""
-    return {r["行番号"]: r for r in rows if r.get("行番号")}
+def rows(src: Path):
+    """版のディレクトリを1行ずつ返す。gz でも素の CSV でも読める。読む順は旧 load() と同じ。"""
+    for path in sorted(list(src.glob("*_food_business_all.csv.gz"))
+                       + list(src.glob("*_food_business_all.csv"))):
+        op = gzip.open if path.suffix == ".gz" else open
+        with op(path, "rt", encoding="utf-8-sig", errors="replace", newline="") as f:
+            yield from csv.DictReader(f)
+
+
+def is_marked(r) -> bool:
+    return bool((r.get("廃業年月日") or "").strip())
+
+
+def usable(r) -> bool:
+    return (clean(r["営業の種類"]).startswith(DINING)
+            and not any(w in clean(r["業態"]) for w in MOBILE)
+            and bool((r["緯度"] or "").strip()) and bool((r["経度"] or "").strip()))
 
 
 def main() -> None:
@@ -49,28 +69,48 @@ def main() -> None:
         return
 
     print(f"{a.name} と {b.name} を突き合わせる")
-    old, new = index(load(a)), index(load(b))
-    print(f"  {a.name}: {len(old):,} 件 / {b.name}: {len(new):,} 件")
 
-    gone = [r for k, r in old.items() if k not in new]
-    marked = [new[k] for k in old if k in new
-              and not (old[k].get("廃業年月日") or "").strip()
-              and (new[k].get("廃業年月日") or "").strip()]
-    added = [r for k, r in new.items() if k not in old]
+    # 次の版: 行番号の集合と、廃業印つきの行（同じ行番号が重なれば後の行が勝つ＝旧 dict と同じ）
+    new_keys = set()
+    new_marked = {}
+    for r in rows(b):
+        k = r.get("行番号")
+        if not k:
+            continue
+        new_keys.add(k)
+        if is_marked(r):
+            new_marked[k] = r if usable(r) else None
+        else:
+            new_marked.pop(k, None)
 
+    # 前の版: 行番号の並び（初出の位置・後の値）と、消えた行
+    old_order = {}
+    old_marked = set()
+    gone = {}
+    for r in rows(a):
+        k = r.get("行番号")
+        if not k:
+            continue
+        old_order[k] = None
+        if is_marked(r):
+            old_marked.add(k)
+        else:
+            old_marked.discard(k)
+        if k not in new_keys:
+            gone[k] = r if usable(r) else None
+
+    print(f"  {a.name}: {len(old_order):,} 件 / {b.name}: {len(new_keys):,} 件")
+    n_marked = sum(1 for k in old_order if k in new_marked and k not in old_marked)
+    n_added = sum(1 for k in new_keys if k not in old_order)
     print(f"\n  消えた   {len(gone):,}（閉店数の上限。掲載同意の取り下げを含む）")
-    print(f"  廃業印   {len(marked):,}（廃業年月日が付いた。理由が確定している）")
-    print(f"  増えた   {len(added):,}（新規開業。初回許可年月日で年が分かる）")
+    print(f"  廃業印   {n_marked:,}（廃業年月日が付いた。理由が確定している）")
+    print(f"  増えた   {n_added:,}（新規開業。初回許可年月日で年が分かる）")
 
-    def usable(r):
-        return (clean(r["営業の種類"]).startswith(DINING)
-                and not any(w in clean(r["業態"]) for w in MOBILE)
-                and (r["緯度"] or "").strip() and (r["経度"] or "").strip())
-
+    marked = [new_marked[k] for k in old_order if k in new_marked and k not in old_marked]
     out = []
-    for kind, items in (("消えた", gone), ("廃業印", marked)):
+    for kind, items in (("消えた", gone.values()), ("廃業印", marked)):
         for r in items:
-            if usable(r):
+            if r is not None:
                 out.append({"種別": kind, "自治体コード": r["自治体コード"],
                             "市区町村名": r["市区町村名"], "業態": clean(r["業態"]),
                             "緯度": r["緯度"], "経度": r["経度"],
@@ -87,7 +127,6 @@ def main() -> None:
         print(f"\n-> {path}  飲食で座標のあるもの {len(out):,} 件")
     else:
         print("\n閉店として取り出せるものが無い（同じ版どうしを比べた場合はこれが正しい）")
-
 
 if __name__ == "__main__":
     main()
